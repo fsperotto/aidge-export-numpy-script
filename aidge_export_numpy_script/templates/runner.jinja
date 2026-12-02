@@ -1,0 +1,43 @@
+"""Run inference with the generated NumPy model."""
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+
+from model import INPUT_DTYPES, INPUT_NAMES, Model
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inputs", type=Path, help="NPZ archive with inputs in graph order")
+    parser.add_argument("--output", type=Path, help="Save ordered output tensors in an NPZ archive")
+    args = parser.parse_args()
+    path = args.inputs
+{% if has_examples %}
+    if path is None:
+        path = Path(__file__).with_name("example_inputs.npz")
+{% endif %}
+    inputs = []
+    if path is not None:
+        with np.load(path, allow_pickle=False) as archive:
+            keys = [f"arr_{index}" for index in range(len(INPUT_NAMES))]
+            if set(archive.files) != set(keys):
+                parser.error(f"Expected ordered NPZ contents named {keys}")
+            inputs = [archive[key] for key in keys]
+    elif INPUT_NAMES:
+        parser.error("Provide --inputs. This export has no bundled example inputs.")
+    for value, name, dtype in zip(inputs, INPUT_NAMES, INPUT_DTYPES):
+        if dtype is not None and value.dtype != np.dtype(dtype):
+            parser.error(f"{name} expects {dtype}, got {value.dtype}")
+
+    outputs = Model()(*inputs)
+    if args.output is None:
+        print(outputs)
+    else:
+        with args.output.open("wb") as stream:
+            np.savez(stream, *outputs)
+
+
+if __name__ == "__main__":
+    main()

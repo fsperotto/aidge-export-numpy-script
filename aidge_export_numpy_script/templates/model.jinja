@@ -1,0 +1,33 @@
+"""NumPy model generated from an Aidge graph."""
+
+import math
+from pathlib import Path
+
+import numpy as np
+
+
+INPUT_NAMES = {{ inputs | list | repr }}
+INPUT_DTYPES = {{ input_dtypes | repr }}
+
+{% include "operator_helpers.jinja" %}
+class Model:
+{% if weights %}
+    def __init__(self):
+        path = Path(__file__).with_name("weights.npz")
+        with np.load(path, allow_pickle=False) as archive:
+            self.producers = {name: archive[name] for name in archive.files}
+
+{% endif %}
+    def forward(self{% for name in inputs %}, {{ name }}{% endfor %}):
+{% for comment in input_comments %}
+        # Input {{ loop.index0 }}: {{ comment }} -> {{ (inputs | list)[loop.index0] }}
+{% endfor %}
+{% for line in lines %}
+        {{ line }}
+{% endfor %}
+{% for comment in output_comments %}
+        # Return {{ loop.index0 }}: {{ comment }}
+{% endfor %}
+        return ({{ results | join(", ") }}{% if results | length == 1 %},{% endif %})
+
+    __call__ = forward

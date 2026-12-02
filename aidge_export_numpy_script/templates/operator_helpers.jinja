@@ -1,0 +1,189 @@
+{% if "FC" in kinds %}
+def _linear(x, weight, bias):
+    y = np.matmul(x, weight.T)
+    return y if bias is None else y + bias
+
+
+{% endif %}
+{% if "BatchNorm2D" in kinds %}
+def _batch_norm(x, mean, variance, scale, shift, *, eps):
+    shape = (1, -1, 1, 1)
+    return (x - mean.reshape(shape)) / np.sqrt(variance.reshape(shape) + eps) * scale.reshape(shape) + shift.reshape(shape)
+
+
+{% endif %}
+{% if "Sigmoid" in kinds %}
+def _sigmoid(x):
+    z = np.exp(-np.abs(x))
+    return np.where(x >= 0, 1 / (1 + z), z / (1 + z))
+
+
+{% endif %}
+{% if "Softmax" in kinds or "LogSoftmax" in kinds %}
+def _softmax(x, *, axis, log=False):
+    shifted = x - np.max(x, axis=axis, keepdims=True)
+    exp = np.exp(shifted)
+    total = np.sum(exp, axis=axis, keepdims=True)
+    return shifted - np.log(total) if log else exp / total
+
+
+{% endif %}
+{% if "Conv1D" in kinds or "Conv2D" in kinds or "Conv3D" in kinds or "MaxPooling2D" in kinds or "AvgPooling2D" in kinds %}
+def _windows(x, kernel, stride, dilation):
+    axes = tuple(range(2, x.ndim))
+    extent = tuple((size - 1) * step + 1 for size, step in zip(kernel, dilation))
+    view = np.lib.stride_tricks.sliding_window_view(x, extent, axis=axes)
+    slices = (slice(None),) * 2
+    slices += tuple(slice(None, None, step) for step in (*stride, *dilation))
+    return view[slices]
+
+
+{% endif %}
+{% if "Conv1D" in kinds or "Conv2D" in kinds or "Conv3D" in kinds %}
+def _conv(x, weight, bias, *, stride, dilation):
+    rank = weight.ndim - 2
+    windows = _windows(x, weight.shape[2:], stride, dilation)
+    source_axes = (1, *range(windows.ndim - rank, windows.ndim))
+    weight_axes = tuple(range(1, weight.ndim))
+    y = np.moveaxis(np.tensordot(windows, weight, axes=(source_axes, weight_axes)), -1, 1)
+    return y if bias is None else y + bias.reshape((1, -1, *([1] * rank)))
+
+
+{% endif %}
+{% if "MaxPooling2D" in kinds or "AvgPooling2D" in kinds %}
+def _pool(x, kernel, stride, dilation, ceil_mode, *, average, indices):
+    height, width = x.shape[2:]
+    end_pad = []
+    for length, size, step, dil in zip((height, width), kernel, stride, dilation):
+        extent = (size - 1) * dil + 1
+        count = (length - extent + (step - 1 if ceil_mode else 0)) // step + 1
+        if count > 0 and (count - 1) * step >= length:
+            count -= 1
+        end_pad.append(max(0, (count - 1) * step + extent - length))
+    if any(end_pad):
+        padding = ((0, 0), (0, 0), (0, end_pad[0]), (0, end_pad[1]))
+        padded = np.pad(x, padding, constant_values=0 if average else -np.inf)
+    else:
+        padded = x
+    windows = _windows(padded, kernel, stride, dilation)
+    if average:
+        if not any(end_pad):
+            return windows.mean(axis=(-2, -1))
+        valid = np.pad(np.ones_like(x[:1, :1], dtype=bool), padding)
+        counts = _windows(valid, kernel, stride, dilation).sum(axis=(-2, -1))
+        return windows.sum(axis=(-2, -1)) / counts.astype(x.dtype)
+    values = windows.max(axis=(-2, -1))
+    if not indices:
+        return values
+    # Return full-input row-major indices, including the batch and channel offset.
+    flat = windows.reshape((*windows.shape[:-2], -1))
+    rows = np.arange(values.shape[-2])[:, None] * stride[0]
+    cols = np.arange(values.shape[-1]) * stride[1]
+    if any(end_pad):
+        # Exclude artificial padding even when the real maximum equals -inf.
+        row_offsets = np.arange(kernel[0]) * dilation[0]
+        col_offsets = np.arange(kernel[1]) * dilation[1]
+        valid = ((rows[..., None, None] + row_offsets[:, None] < height)
+                 & (cols[:, None, None] + col_offsets < width))
+        ties = (windows == values[..., None, None]) | np.isnan(windows)
+        local = (ties & valid).reshape(flat.shape).argmax(axis=-1)
+    else:
+        local = flat.argmax(axis=-1)
+    planes = np.arange(x.shape[0] * x.shape[1]).reshape(x.shape[0], x.shape[1], 1, 1)
+    source_rows = rows + (local // kernel[1]) * dilation[0]
+    source_cols = cols + (local % kernel[1]) * dilation[1]
+    return values, (planes * height + source_rows) * width + source_cols
+
+
+{% endif %}
+{% if "Gather" in kinds %}
+def _gather(x, indices, *, axis):
+    return np.take(x, indices.astype(np.int64, copy=False), axis=axis)
+
+
+{% endif %}
+{% if "Pad" in kinds %}
+def _pad(x, pads, value, axes, *, mode):
+    if len(axes) == 0:
+        axes = range(x.ndim - len(pads) // 2, x.ndim)
+    if len(pads) != 2 * len(axes):
+        raise ValueError("Pad expects a start and end value for each axis")
+    widths = [(0, 0)] * x.ndim
+    for axis, pair in zip(axes, zip(pads[:len(axes)], pads[len(axes):])):
+        widths[axis] = tuple(map(int, pair))
+    cropped = x[tuple(slice(max(0, -a), x.shape[i] - max(0, -b))
+                      for i, (a, b) in enumerate(widths))]
+    widths = [(max(0, a), max(0, b)) for a, b in widths]
+    if mode == "constant":
+        return np.pad(cropped, widths, mode=mode, constant_values=float(value))
+    return np.pad(cropped, widths, mode="edge" if mode == "replicate" else mode)
+
+
+{% endif %}
+{% if "Reshape" in kinds %}
+def _reshape(x, shape, *, allow_zero):
+    if not allow_zero:
+        shape = [x.shape[i] if size == 0 else size for i, size in enumerate(shape)]
+    return x.reshape(shape)
+
+
+{% endif %}
+{% if "Squeeze" in kinds or "Unsqueeze" in kinds %}
+def _axes_call(x, axes, *, unsqueeze):
+    if unsqueeze:
+        return np.expand_dims(x, tuple(axes))
+    return np.squeeze(x, axis=tuple(axes) if len(axes) else None)
+
+
+{% endif %}
+{% if "Resize" in kinds %}
+def _resize(x, scales, sizes, axes, mode, coordinate):
+    if any(not -x.ndim <= axis < x.ndim for axis in axes):
+        raise ValueError("Resize axis is out of range")
+    axes = tuple(axis % x.ndim for axis in axes) or tuple(range(x.ndim))
+    if len(set(axes)) != len(axes):
+        raise ValueError("Resize axes must be distinct")
+    old_sizes = [x.shape[axis] for axis in axes]
+    if sizes is None:
+        sizes = [math.floor(old * float(scale)) for old, scale in zip(old_sizes, scales)]
+    else:
+        scales = [int(size) / old for size, old in zip(sizes, old_sizes)]
+    if len(axes) != len(sizes) or len(axes) != len(scales):
+        raise ValueError("Resize expects one size or scale per axis")
+
+    for axis, old, size, scale in zip(axes, old_sizes, sizes, scales):
+        pos = np.arange(int(size), dtype=np.float64)
+        if coordinate == "HALF_PIXEL":
+            pos = (pos + 0.5) / scale - 0.5
+        elif coordinate == "ALIGN_CORNERS":
+            pos *= (old - 1) / max(int(size) - 1, 1)
+        else:
+            pos /= scale
+        if mode == "LINEAR":
+            lo = np.floor(pos)
+            shape = [1] * x.ndim
+            shape[axis] = int(size)
+            fraction = (pos - lo).astype(x.dtype).reshape(shape)
+            left = np.take(x, lo.clip(0, old - 1).astype(np.intp), axis=axis)
+            right = np.take(x, (lo + 1).clip(0, old - 1).astype(np.intp), axis=axis)
+            x = left * (1 - fraction) + right * fraction
+        else:
+            rounding = {
+                "FLOOR": np.floor, "CEIL": np.ceil,
+                "ROUND_PREFER_FLOOR": lambda p: np.ceil(p - 0.5),
+                "ROUND_PREFER_CEIL": lambda p: np.floor(p + 0.5),
+            }[mode]
+            x = np.take(x, rounding(pos).clip(0, old - 1).astype(np.intp), axis=axis)
+    return x
+
+
+{% endif %}
+
+{% if "Split" in kinds %}
+def _split(x, sizes, *, axis):
+    if sum(sizes) != x.shape[axis]:
+        raise ValueError("Split sizes must sum to the runtime axis length")
+    return np.split(x, np.cumsum(sizes[:-1]), axis=axis)
+
+
+{% endif %}
